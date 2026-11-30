@@ -126,6 +126,7 @@ make build && ./bin/docker-mirror-gateway -config config.yaml
 - 搜索结果来自与控制台同一套多源搜索（`search.sources`，默认 `hub` / `quay` / `mcr`），选中后仍从网关拉取镜像。
 - 需要 `search.enabled: true`（默认开启）；关掉搜索后 `/v1/search` 返回 404，群晖里会显示搜索为空。
 - 与 `/v2/` 一样受 `access.allow` / `access.deny` IP 白名单约束。
+- 群晖会把搜索词改写成 `q=library/关键词`，而 Docker Hub 会把 `library/` 当成命名空间、忽略关键词；网关会自动去掉这个前缀，保证搜 `midaug` 能搜到 `midaug/*` 这类用户仓库。
 - 群晖「镜像」列表依赖 `GET /v2/_catalog`，其中只包含网关拉取过的仓库，没拉过的不会出现。
 
 细节见[运行与运维 · 拉取端兼容接口](docs/operations.md#拉取端兼容接口)。

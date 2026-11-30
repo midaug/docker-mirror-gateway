@@ -110,6 +110,65 @@ func TestSearchNormalizesLibraryPrefix(t *testing.T) {
 	}
 }
 
+func TestSearchStripsLibraryQueryPrefix(t *testing.T) {
+	var gotQuery atomic.Value
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery.Store(r.URL.Query().Get("query"))
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"results":[{"repo_name":"midaug/kibana","short_description":"kibana 6.3.1"}]}`)
+	}))
+	defer hub.Close()
+	stubSources(t, hub, nil)
+
+	svc := New(nil, 3*time.Second, []string{"hub"}, false, discardLogger())
+	resp := svc.Search(context.Background(), "library/midaug", 5)
+
+	if got := gotQuery.Load(); got != "midaug" {
+		t.Fatalf("群晖的 library/ 前缀应被去掉，上游收到 %q", got)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].Name != "midaug/kibana" {
+		t.Fatalf("结果不对: %+v", resp.Results)
+	}
+}
+
+func TestSearchKeepsBareLibraryQuery(t *testing.T) {
+	var gotQuery atomic.Value
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery.Store(r.URL.Query().Get("query"))
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"results":[{"repo_name":"library/nginx","is_official":true}]}`)
+	}))
+	defer hub.Close()
+	stubSources(t, hub, nil)
+
+	svc := New(nil, 3*time.Second, []string{"hub"}, false, discardLogger())
+	svc.Search(context.Background(), "library/", 5)
+
+	if got := gotQuery.Load(); got != "library/" {
+		t.Fatalf("单独的前缀是在拉默认列表，不该改成空查询，上游收到 %q", got)
+	}
+}
+
+func TestStripLibraryNamespace(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"library/midaug", "midaug", true},
+		{"Library/Nginx", "Nginx", true},
+		{"library/", "library/", false},
+		{"library", "library", false},
+		{"midaug/library", "midaug/library", false},
+	}
+	for _, c := range cases {
+		got, ok := stripLibraryNamespace(c.in)
+		if got != c.want || ok != c.ok {
+			t.Errorf("stripLibraryNamespace(%q) = (%q, %v), 期望 (%q, %v)", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
 func TestSearchPartialFailure(t *testing.T) {
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)

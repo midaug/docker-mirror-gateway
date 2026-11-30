@@ -307,6 +307,13 @@ func (s *Service) search(ctx context.Context, query string, limit int, enrichFie
 	// "nginx:1.31.8" 拆成名字 + 期望版本：名字照常搜索，版本用来
 	// 过滤结果——只保留确实拥有这个标签的仓库。
 	searchName, tagFilter := splitQueryTag(query)
+	// 群晖等 NAS 客户端会把搜索词改写成 "library/关键词"（群晖日志里就是
+	// q=library/nginx）。Docker Hub 把 library/ 当作命名空间而不是关键词，
+	// q=library/midaug 只会返回 nginx、ubuntu 这类热门官方镜像，用户自己的
+	// 仓库一条都搜不到。去掉前缀，按真实关键词搜索。
+	if stripped, ok := stripLibraryNamespace(searchName); ok {
+		searchName = stripped
+	}
 	if limit <= 0 {
 		limit = 20
 	}
@@ -1063,6 +1070,19 @@ func compareVersion(a, b []int) int {
 		}
 	}
 	return 0
+}
+
+// stripLibraryNamespace 去掉查询词前面的 Docker Hub 官方命名空间。
+//
+// 返回的第二个值表示是否真的改写了查询词。查询词恰好是 "library/" 时
+// 保持原样：那是群晖首页在拉默认列表，交给上游按命名空间返回热门官方
+// 镜像才是它想要的结果；改成空串反而会让页面变空。
+func stripLibraryNamespace(name string) (string, bool) {
+	const prefix = "library/"
+	if len(name) <= len(prefix) || !strings.EqualFold(name[:len(prefix)], prefix) {
+		return name, false
+	}
+	return name[len(prefix):], true
 }
 
 // splitQueryTag 把 "nginx:1.31.8" 拆成 ("nginx", "1.31.8")。

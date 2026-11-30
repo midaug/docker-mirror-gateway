@@ -167,6 +167,8 @@ access:
 
 这两个端点的主要用途是兼容群晖 Docker（DSM / Container Manager）的注册表搜索：它先请求 `/v2/_catalog` 拿已加载的镜像仓库，再用 `/v1/search?q=...` 搜索 Hub 仓库，缺了就会显示搜索为空或列表加载失败。其他 NAS、面板类镜像界面同理。两者与 `/v2/` 一样受 IP 白名单约束。
 
+群晖会把搜索词改写成 `q=library/<关键词>`（例如搜 `nginx` 时请求 `q=library/nginx`）。Docker Hub 把 `library/` 当作命名空间而不是关键词，直接透传只会返回 nginx、ubuntu 这类热门官方镜像，用户自己的仓库一条都搜不到。`/v1/search` 会自动去掉这个前缀再搜索；`q=library/` 单独出现时保留原样，用于群晖首页拉取默认列表。
+
 ## 管理接口与监控
 
 | 方法 | 路径 | 说明 |
