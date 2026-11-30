@@ -694,3 +694,29 @@ func TestGroupConfigIsDockerHub(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchExpandCatalogEnabled(t *testing.T) {
+	cfg := SearchConfig{}
+	if !cfg.ExpandCatalogEnabled() {
+		t.Error("未配置时默认应开启 catalog 补全")
+	}
+	off := false
+	cfg.ExpandCatalog = &off
+	if cfg.ExpandCatalogEnabled() {
+		t.Error("显式关闭后应生效")
+	}
+}
+
+func TestLoadExpandCatalog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("search:\n  expandCatalog: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Search.ExpandCatalogEnabled() {
+		t.Error("配置里的 expandCatalog: false 未生效")
+	}
+}

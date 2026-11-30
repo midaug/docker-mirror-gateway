@@ -163,9 +163,16 @@ access:
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/v1/search?q=nginx&n=25&page=1` | Docker Registry v1 搜索，结果来自与控制台相同的多源搜索（受 `search.enabled` 控制） |
-| GET | `/v2/_catalog?n=100&last=...` | 仓库目录：拉取记录中出现过的仓库名去重、按名称排序，支持 `n` / `last` 分页 |
+| GET | `/v2/_catalog?n=100&last=...` | 仓库目录：拉取记录中出现过的仓库名，加上 Docker Hub 命名空间下的其他仓库（`search.expandCatalog`），去重排序，支持 `n` / `last` 分页 |
 
-这两个端点的主要用途是兼容群晖 Docker（DSM / Container Manager）的注册表搜索：它先请求 `/v2/_catalog` 拿已加载的镜像仓库，再用 `/v1/search?q=...` 搜索 Hub 仓库，缺了就会显示搜索为空或列表加载失败。其他 NAS、面板类镜像界面同理。两者与 `/v2/` 一样受 IP 白名单约束。
+这两个端点的主要用途是兼容群晖 Docker（DSM / Container Manager）的注册表搜索，缺了就会显示搜索为空或列表加载失败。两个版本的请求方式不同：
+
+- **Container Manager（DSM 7.2）**：先查 `/v2/_catalog`，再用 `/v1/search?q=...` 搜索 Hub 仓库。
+- **Docker 套件（DSM 7.1 及更早）**：只拉 `/v2/_catalog`，在本地按关键字过滤，不会调用 `/v1/search`。
+
+针对第二种客户端，`search.expandCatalog`（默认开启）会把 catalog 中出现过的 Docker Hub 命名空间（如 `midaug`）下的其他仓库一并列进 catalog：每个命名空间最多 500 个，结果缓存 10 分钟，只处理 Docker Hub 分组。这样搜 `midaug` 能看到该命名空间下的全部仓库，而不只是拉过的那几个；Hub 上的任意关键字（如直接搜 `redis`）仍受这类客户端「只过滤 catalog」的限制。
+
+其他 NAS、面板类镜像界面同理。两者与 `/v2/` 一样受 IP 白名单约束。
 
 群晖会把搜索词改写成 `q=library/<关键词>`（例如搜 `nginx` 时请求 `q=library/nginx`）。Docker Hub 把 `library/` 当作命名空间而不是关键词，直接透传只会返回 nginx、ubuntu 这类热门官方镜像，用户自己的仓库一条都搜不到。`/v1/search` 会自动去掉这个前缀再搜索；`q=library/` 单独出现时保留原样，用于群晖首页拉取默认列表。
 

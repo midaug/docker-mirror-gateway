@@ -102,6 +102,11 @@ func run() error {
 	if hubUser != "" {
 		logger.Info("Docker Hub 搜索将使用配置的账号认证")
 	}
+	// 群晖 Docker 套件在私有注册表里只拉 /v2/_catalog 再本地过滤，不会调
+	// /v1/search。补全命名空间后，搜索自己的仓库才能看到没拉过的镜像。
+	if cfg.Search.Enabled && cfg.Search.ExpandCatalogEnabled() {
+		proxy.SetCatalogExpander(searchSvc.ExpandCatalog)
+	}
 
 	api, err := server.New(server.Options{
 		Config:  cfg,

@@ -48,6 +48,7 @@ search:
   timeout: 8s
   enrichUpdated: true           # 补查 Quay 更新时间
   enrichTags: true              # 补查最新版本号
+  expandCatalog: true           # 把命名空间下的其他仓库补进 /v2/_catalog（群晖搜索用）
 
 health:
   interval: 1m                  # 探测间隔

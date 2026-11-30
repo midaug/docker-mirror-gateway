@@ -121,13 +121,17 @@ make build && ./bin/docker-mirror-gateway -config config.yaml
 
 ### 群晖 Docker 注册表搜索
 
-群晖 DSM 的 Docker / Container Manager 在「注册表」里搜索镜像时走的是 Docker Registry v1 的旧接口：先查 `/v2/_catalog` 列出已加载的仓库，再用 `GET /v1/search?q=...` 搜索。网关在拉取端口实现了这两个接口，把网关地址添加为注册表即可直接搜索：
+群晖 DSM 的 Docker / Container Manager 在「注册表」里搜索镜像时走的是 Docker Registry v1 的旧接口，两个版本行为不同：
 
-- 搜索结果来自与控制台同一套多源搜索（`search.sources`，默认 `hub` / `quay` / `mcr`），选中后仍从网关拉取镜像。
-- 需要 `search.enabled: true`（默认开启）；关掉搜索后 `/v1/search` 返回 404，群晖里会显示搜索为空。
+- **Container Manager（DSM 7.2）**：先查 `/v2/_catalog`，再用 `GET /v1/search?q=...` 搜索，结果来自与控制台同一套多源搜索（`search.sources`，默认 `hub` / `quay` / `mcr`）。
+- **Docker 套件（DSM 7.1 及更早）**：不调用 `/v1/search`，只拉 `/v2/_catalog` 后在本地按关键字过滤。
+
+网关在拉取端口实现了这两个接口。针对第二种客户端，`search.expandCatalog`（默认开启）会把 catalog 中出现过的 Docker Hub 命名空间（如 `midaug`）下的其他仓库也列进 catalog（每个命名空间最多 500 个，缓存 10 分钟），因此搜 `midaug` 能看到该命名空间下的全部仓库，而不只是拉过的那几个。
+
+- 需要 `search.enabled: true`（默认开启）；关掉搜索后 `/v1/search` 返回 404，catalog 也不再补全。
 - 与 `/v2/` 一样受 `access.allow` / `access.deny` IP 白名单约束。
-- 群晖会把搜索词改写成 `q=library/关键词`，而 Docker Hub 会把 `library/` 当成命名空间、忽略关键词；网关会自动去掉这个前缀，保证搜 `midaug` 能搜到 `midaug/*` 这类用户仓库。
-- 群晖「镜像」列表依赖 `GET /v2/_catalog`，其中只包含网关拉取过的仓库，没拉过的不会出现。
+- 群晖会把搜索词改写成 `q=library/关键词`，而 Docker Hub 会把 `library/` 当成命名空间、忽略关键词；`/v1/search` 会自动去掉这个前缀，保证搜 `midaug` 能搜到 `midaug/*` 这类用户仓库。
+- 只过滤 catalog 的客户端仍受目录范围限制：Hub 上任意关键字（如直接搜 `redis`）只能匹配到已补全或已拉取的仓库。
 
 细节见[运行与运维 · 拉取端兼容接口](docs/operations.md#拉取端兼容接口)。
 

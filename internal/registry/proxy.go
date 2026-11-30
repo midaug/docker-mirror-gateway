@@ -120,6 +120,11 @@ type Proxy struct {
 	maxManifestBytes int64
 	activity         *activity.Tracker
 
+	// catalogExpander 可选：为 /v2/_catalog 补充命名空间下的其他仓库。
+	// 群晖 Docker 在私有注册表里搜索时只拉 catalog 再本地过滤，不会调
+	// /v1/search；补全后这些客户端才能"搜"到没拉过的镜像。
+	catalogExpander func(context.Context, []string) []string
+
 	hits   *metrics.Counter
 	misses *metrics.Counter
 	bytes  *metrics.Counter
@@ -1035,12 +1040,22 @@ const maxCatalogPage = 1000
 // 网关是拉取代理，无法枚举上游全部仓库；这里把「本地见过的仓库」当作目录，
 // 让依赖 _catalog 的第三方 UI 能正常浏览，而不是收到 404。
 // 支持 Registry v2 规范的 n / last 分页。
+// SetCatalogExpander 注入 catalog 补全函数。
+//
+// 参数是 catalog 里属于 Docker Hub 分组的仓库名，返回值是要额外列出的
+// 仓库名。装配层通常传搜索服务的 ExpandCatalog；测试可以传桩函数。
+func (p *Proxy) SetCatalogExpander(fn func(context.Context, []string) []string) {
+	p.catalogExpander = fn
+}
+
 func (p *Proxy) ServeCatalog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeMethodNotAllowed(w, "GET, HEAD")
 		return
 	}
-	n := 100
+	// 没传 n 时返回全部（上限 maxCatalogPage）。群晖这类客户端只发一次
+	// /v2/_catalog、不会跟 Link 翻页，默认 100 会在补全后截断列表。
+	n := maxCatalogPage
 	if v := r.URL.Query().Get("n"); v != "" {
 		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
 			n = parsed
@@ -1050,7 +1065,12 @@ func (p *Proxy) ServeCatalog(w http.ResponseWriter, r *http.Request) {
 		n = maxCatalogPage
 	}
 
-	repos := p.knownRepositories()
+	repos, hubRepos := p.knownRepositories()
+	if p.catalogExpander != nil && len(hubRepos) > 0 {
+		if extra := p.catalogExpander(r.Context(), hubRepos); len(extra) > 0 {
+			repos = mergeRepositories(repos, extra)
+		}
+	}
 	start := 0
 	if last := r.URL.Query().Get("last"); last != "" {
 		// last 是上一页最后一个仓库名，下一页从它之后开始。
@@ -1079,13 +1099,19 @@ func (p *Proxy) ServeCatalog(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string][]string{"repositories": page})
 }
 
-// knownRepositories 返回拉取记录中出现过的仓库名（去重、按字母排序）。
+// knownRepositories 返回拉取记录中出现过的仓库名（去重、按字母排序），
+// 以及其中属于 Docker Hub 分组的子集。
 //
 // 只认至少成功过一次的仓库：一次打错名字的 404 尝试也会留下 failed 记录，
 // 把它算进目录会让 NAS 的镜像列表里出现根本不存在的仓库。
-func (p *Proxy) knownRepositories() []string {
+//
+// 第二个返回值只用于 catalog 命名空间补全：其他分组的仓库名首段是别名或
+// 上游命名空间（quay/...），拿去 Docker Hub 查会得到不相关的结果。
+func (p *Proxy) knownRepositories() (repos, hubRepos []string) {
 	records := p.activity.List(0)
+	hubGroups := p.dockerHubGroupNames()
 	seen := make(map[string]bool, len(records))
+	hubSeen := make(map[string]bool)
 	for _, rec := range records {
 		if rec.Repo == "" {
 			continue
@@ -1097,15 +1123,52 @@ func (p *Proxy) knownRepositories() []string {
 			continue
 		}
 		seen[rec.Repo] = true
+		if hubGroups[rec.Group] {
+			hubSeen[rec.Repo] = true
+		}
 	}
-	repos := make([]string, 0, len(seen))
+	repos = make([]string, 0, len(seen))
 	for repo, ok := range seen {
 		if ok {
 			repos = append(repos, repo)
 		}
 	}
 	sort.Strings(repos)
-	return repos
+	hubRepos = make([]string, 0, len(hubSeen))
+	for repo := range hubSeen {
+		hubRepos = append(hubRepos, repo)
+	}
+	sort.Strings(hubRepos)
+	return repos, hubRepos
+}
+
+// dockerHubGroupNames 返回面向 Docker Hub 的分组名集合。
+func (p *Proxy) dockerHubGroupNames() map[string]bool {
+	groups := p.router.Groups()
+	out := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		if g.DockerHub {
+			out[g.Name] = true
+		}
+	}
+	return out
+}
+
+// mergeRepositories 合并两组仓库名，去重后按字母排序。
+func mergeRepositories(base, extra []string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, repo := range list {
+			if repo == "" || seen[repo] {
+				continue
+			}
+			seen[repo] = true
+			out = append(out, repo)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // resolve 把仓库名解析到分组；ref 非空时用该 manifest 做精确判定。

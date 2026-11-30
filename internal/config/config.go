@@ -317,6 +317,21 @@ type SearchConfig struct {
 	// EnrichTags 表示是否补查「除 latest 外的最新版本号」。
 	// 和 EnrichUpdated 共用同一次标签查询，两者都关才完全不发请求。
 	EnrichTags *bool `yaml:"enrichTags"`
+	// ExpandCatalog 表示把 catalog 中出现过的 Docker Hub 命名空间下的其他
+	// 仓库也列进 /v2/_catalog。
+	//
+	// 群晖 Docker（DSM 7.1 及更早的 Docker 套件）在私有注册表里搜索时不会
+	// 调用 /v1/search，而是拉 /v2/_catalog 后本地按关键字过滤；catalog 里
+	// 只有真正代理过的仓库，搜自己的命名空间时只能看到拉过的那几个。
+	ExpandCatalog *bool `yaml:"expandCatalog"`
+}
+
+// ExpandCatalogEnabled 报告是否补全 catalog 的命名空间，默认开启。
+func (c SearchConfig) ExpandCatalogEnabled() bool {
+	if c.ExpandCatalog == nil {
+		return true
+	}
+	return *c.ExpandCatalog
 }
 
 type HealthConfig struct {

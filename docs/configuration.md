@@ -100,6 +100,7 @@ data:
 | `search.timeout` | `8s` | 单次搜索总超时 |
 | `search.enrichUpdated` | `true` | 是否补查 Quay 的更新时间 |
 | `search.enrichTags` | `true` | 是否补查除 latest 外的最新版本号 |
+| `search.expandCatalog` | `true` | 把 catalog 中命名空间下的其他 Hub 仓库补进 `/v2/_catalog`（群晖 Docker 搜索用） |
 
 > `health.probeRepo` / `probeTag` 只对旧版单分组配置（`group:`）生效，多分组请用 `groups[].probeRepo`。
 
@@ -196,6 +197,8 @@ groups:
 如果 Docker Hub 官方源（组名 `dockerhub` / `hub`，或组内有 `registry-1.docker.io` 的官方源——改过组名也能识别）配了 `username` + `password`（密码或 PAT，且 `auth` 为默认的 `config`），搜索会自动用它换取 API token 并带上，享受认证用户的限流配额——匿名搜索按出口 IP 限流，共享代理出口容易返回 403。换 token 失败时自动降级为匿名，不影响搜索；`auth: passthrough` 的源没有配置账号，不参与。
 
 `hub.docker.com` 会对容器、机房、共享出口 IP 的 API 客户端返回 Cloudflare 人机校验页（`Just a moment...`，HTTP 403）。搜索遇到这类响应会自动改用 `docker search` 使用的旧版索引接口 `index.docker.io/v1/search`（该接口不做 JS 校验），标签补查改用 `registry.hub.docker.com`，日志只在首次提示「已自动改用旧版索引接口」。兜底是与主接口串行的第二次请求，`search.timeout` 不建议低于 `6s`（默认 `8s` 足够），否则可能来不及完成；两个端点都被拦时，给官方源配一个能出网的 `proxy`——搜索会复用这条代理。
+
+群晖 DSM 7.1 及更早的 Docker 套件在「注册表」里搜索私有注册表时不会调用 `/v1/search`，而是拉 `/v2/_catalog` 后本地按关键字过滤。catalog 只包含网关代理过的仓库，搜自己的命名空间（如 `midaug`）时只能看到拉过的那几个。`search.expandCatalog`（默认开启）会把 catalog 中出现过的 Docker Hub 命名空间下的其他仓库也列出来：每个命名空间最多 500 个，结果缓存 10 分钟；只处理 Docker Hub 分组，Quay 等分组的别名不会误查。关掉后 catalog 恢复为只列已代理仓库。
 
 控制台的 `/api/v1/search` 与拉取端口兼容的 `/v1/search`（Registry v1）共用这套配置、来源与超时；`search.enabled=false` 时两者都返回 404。
 

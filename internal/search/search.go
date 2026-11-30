@@ -182,6 +182,11 @@ type Service struct {
 	tagMu    sync.Mutex
 	tagCache map[string]tagInfo // 来源/仓库 -> 最新标签信息
 
+	// nsMu/nsCache 缓存命名空间下的仓库列表，供 ExpandCatalog 补全
+	// /v2/_catalog 使用（群晖这类只在 catalog 里本地过滤的客户端）。
+	nsMu    sync.Mutex
+	nsCache map[string]namespaceEntry
+
 	mcrMu    sync.Mutex
 	mcrAt    time.Time
 	mcrRepos []string
@@ -257,6 +262,7 @@ func New(client *http.Client, timeout time.Duration, sources []string, enrichUpd
 		down:          make(map[string]time.Time),
 		downCool:      make(map[string]time.Duration),
 		tagCache:      make(map[string]tagInfo),
+		nsCache:       make(map[string]namespaceEntry),
 	}
 	for _, opt := range opts {
 		opt(s)
