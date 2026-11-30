@@ -3,12 +3,21 @@ name: Docker
 # 打 tag（如 v1.0.0）时构建多架构容器镜像并发布到 Docker Hub：
 #   midaug/docker-mirror-gateway:1.2.3 / 1.2 / latest
 # 支持 linux/amd64、linux/arm64、linux/arm/v7、linux/386。
-# 在 Actions 页面手动触发时只构建 amd64 验证 Dockerfile 可用，不推送。
+#
+# 在 Actions 页面手动触发：
+#   - 不填 preview_tag：只构建 amd64 做 Dockerfile 冒烟验证，不推送；
+#   - 填 preview_tag（如 0.0.4-rc1）：构建全架构并只推这个标签，
+#     不动 latest、不创建 Release，用于发版前在真实环境验证。
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      preview_tag:
+        description: '预览标签（如 0.0.4-rc1）；留空则只构建 amd64 不推送'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -21,6 +30,14 @@ jobs:
     name: Build & push image
     runs-on: ubuntu-latest
     steps:
+      - name: Validate preview tag
+        if: github.event_name == 'workflow_dispatch' && inputs.preview_tag != ''
+        run: |
+          if ! [[ "${{ inputs.preview_tag }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]*$ ]]; then
+            echo "::error::preview_tag 必须形如 0.0.4-rc1，避免误推 latest 或正式版本"
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v5
 
@@ -38,13 +55,14 @@ jobs:
       # 配置 DOCKERHUB_USERNAME 与 DOCKERHUB_TOKEN（Docker Hub → Account
       # Settings → Security → New Access Token，权限选 Read & Write）。
       - name: Login to Docker Hub
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.preview_tag != '')
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 版本 tag：1.2.3 / 1.2 / 1 / latest（v 前缀自动去除）；手动触发：dev
+      # 正式 tag：1.2.3 / 1.2 / 1 / latest（v 前缀自动去除，预发布 tag 不动别名）
+      # 手动预览：只推 preview_tag；普通手动触发：dev（仅本地加载，不推送）
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v5
@@ -52,34 +70,38 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
-            type=raw,value=dev,enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+            type=semver,pattern={{major}},enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
+            type=raw,value=${{ inputs.preview_tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.preview_tag != '' }}
+            type=raw,value=dev,enable=${{ github.event_name == 'workflow_dispatch' && inputs.preview_tag == '' }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
-          # tag 触发构建全架构并推送；手动触发只构建 amd64 做验证
-          platforms: ${{ startsWith(github.ref, 'refs/tags/') && 'linux/amd64,linux/arm64,linux/arm/v7,linux/386' || 'linux/amd64' }}
-          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          # 正式 tag 或预览标签：全架构并推送；普通手动触发：只构建 amd64 并可加载
+          platforms: ${{ (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.preview_tag != '')) && 'linux/amd64,linux/arm64,linux/arm/v7,linux/386' || 'linux/amd64' }}
+          push: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.preview_tag != '') }}
+          load: ${{ github.event_name == 'workflow_dispatch' && inputs.preview_tag == '' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
+            VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || (inputs.preview_tag != '' && inputs.preview_tag || 'dev') }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false # 避免推送带 unknown/unknown 架构的 attest 清单
 
-      # 手动触发时拉起来冒烟验证：健康检查能过才算构建成功
+      # 手动触发时拉起来冒烟验证：健康检查能过才算构建成功。
+      # 预览镜像已推送，从仓库拉取；普通手动触发用 --load 加载到本地。
       - name: Smoke test (workflow_dispatch)
         if: github.event_name == 'workflow_dispatch'
         run: |
-          docker run -d --name smoke -p 8080:8080 ${{ env.IMAGE }}:dev
+          TAG="${{ inputs.preview_tag != '' && inputs.preview_tag || 'dev' }}"
+          docker run -d --name smoke -p 8080:8080 ${{ env.IMAGE }}:$TAG
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:8080/healthz > /dev/null; then
-              echo "✅ 健康检查通过"
+              echo "✅ 健康检查通过：${{ env.IMAGE }}:$TAG"
               exit 0
             fi
             sleep 1
