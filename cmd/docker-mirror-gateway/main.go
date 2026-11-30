@@ -331,7 +331,8 @@ func newLogger(cfg config.LogConfig) *slog.Logger {
 // 找不到时返回空，搜索服务降级为匿名。
 func dockerHubSearchCredentials(cfg *config.Config) (string, string) {
 	for _, g := range cfg.Groups {
-		if g.Name != "dockerhub" && g.Name != "hub" {
+		// 组名是 dockerhub/hub，或组内有 Docker Hub 官方源；改名也不会漏掉账号。
+		if !g.IsDockerHub() {
 			continue
 		}
 		for _, u := range g.Upstreams {

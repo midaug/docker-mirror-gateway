@@ -289,3 +289,28 @@ func TestProxiedSearchClientWithoutProxy(t *testing.T) {
 		t.Fatal("没有显式代理时应返回 nil")
 	}
 }
+
+// 分组改名后，只要组内有 Docker Hub 官方源，搜索仍应选中该组的代理上游。
+func TestProxiedSearchClientRenamedGroup(t *testing.T) {
+	r := newRouterForTest(t, []config.GroupConfig{
+		{
+			Name: "mirror-docker", Priority: 10, Default: true,
+			Upstreams: []config.UpstreamConfig{
+				{Name: "fast-mirror", URL: "https://mirror.example.com", Priority: 10},
+				{Name: "official", URL: "https://registry-1.docker.io", Priority: 100, Proxy: "socks5://127.0.0.1:1080"},
+			},
+		},
+	}, nil)
+
+	client := r.ProxiedSearchClient()
+	if client == nil {
+		t.Fatal("改名分组里的官方源配了代理，不该返回 nil")
+	}
+	plain := r.SearchClient()
+	if plain == nil {
+		t.Fatal("改名分组的 SearchClient 也不该返回 nil，否则 Quay/MCR 会丢掉上游客户端")
+	}
+	if client == plain {
+		t.Fatal("ProxiedSearchClient 应返回代理上游的客户端")
+	}
+}

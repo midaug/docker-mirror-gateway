@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,9 +24,14 @@ func stubSources(t *testing.T, hub, quay *httptest.Server) {
 	t.Helper()
 	oldHub, oldQuay, oldTag := hubSearchURL, quaySearchURL, quayRepositoryTagURL
 	oldHubTag, oldMCRTag := hubTagURL, mcrTagURL
+	oldHubFallback, oldHubTagFallback := hubSearchFallbackURL, hubTagFallbackURL
 	if hub != nil {
 		hubSearchURL = hub.URL + "/v2/search/repositories/"
 		hubTagURL = hub.URL + "/v2/repositories/"
+		// 兜底地址默认指向同一假服务的不同路径，保证任何用例都不会打到外网；
+		// 专门测兜底的用例会再覆盖成独立的假服务。
+		hubSearchFallbackURL = hub.URL + "/v1/search"
+		hubTagFallbackURL = hub.URL + "/fallback/v2/repositories/"
 	}
 	if quay != nil {
 		quaySearchURL = quay.URL + "/api/v1/find/repositories"
@@ -34,6 +40,7 @@ func stubSources(t *testing.T, hub, quay *httptest.Server) {
 	t.Cleanup(func() {
 		hubSearchURL, quaySearchURL, quayRepositoryTagURL = oldHub, oldQuay, oldTag
 		hubTagURL, mcrTagURL = oldHubTag, oldMCRTag
+		hubSearchFallbackURL, hubTagFallbackURL = oldHubFallback, oldHubTagFallback
 	})
 }
 
@@ -627,6 +634,7 @@ func TestCooldownForErrorClass(t *testing.T) {
 		{"403", &statusError{code: http.StatusForbidden}, rateLimitCooldown},
 		{"429", &statusError{code: http.StatusTooManyRequests}, rateLimitCooldown},
 		{"403 带响应体", &statusError{code: http.StatusForbidden, msg: "rate limit exceeded"}, rateLimitCooldown},
+		{"200 人机校验按短冷却", &statusError{code: http.StatusOK, challenge: true}, rateLimitCooldown},
 		{"500", &statusError{code: http.StatusInternalServerError}, serverErrorCooldown},
 		{"503", &statusError{code: http.StatusServiceUnavailable}, serverErrorCooldown},
 		{"404 按默认", &statusError{code: http.StatusNotFound}, sourceCooldown},
@@ -908,5 +916,230 @@ func TestHubAuthDoesNotRetryFreshToken(t *testing.T) {
 	}
 	if !svc.coolingDown("hub") {
 		t.Error("凭据无效时 Hub 应进入冷却，避免每次搜索都重登")
+	}
+}
+
+// hub.docker.com 对非浏览器客户端弹 Cloudflare 人机校验时，
+// 应自动换到 docker CLI 使用的 index.docker.io 旧版接口，而不是让 hub 缺结果。
+func TestHubSearchFallsBackOnCloudflareChallenge(t *testing.T) {
+	const challengeHTML = `<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title>` +
+		`<meta http-equiv="content-security-policy" content="default-src 'none'; script-src https://challenges.cloudflare.com">` +
+		`</head><body></body></html>`
+
+	var primaryHits, fallbackHits atomic.Int64
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, challengeHTML)
+	}))
+	defer primary.Close()
+
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		if r.URL.Path != "/v1/search" {
+			t.Errorf("兜底请求路径 = %q", r.URL.Path)
+		}
+		if got := r.URL.Query().Get("q"); got != "nginx" {
+			t.Errorf("兜底查询词 = %q", got)
+		}
+		if got := r.URL.Query().Get("n"); got != "5" {
+			t.Errorf("兜底 n = %q", got)
+		}
+		io.WriteString(w, `{"num_results":1,"page_size":5,"results":[{"name":"nginx","description":"Official build of Nginx.","star_count":20000,"pull_count":1000000,"is_official":true,"is_automated":false}]}`)
+	}))
+	defer fallback.Close()
+
+	stubSources(t, primary, nil)
+	hubSearchFallbackURL = fallback.URL + "/v1/search"
+
+	svc := New(nil, 3*time.Second, []string{"hub"}, false, discardLogger(), WithHubClient(primary.Client()))
+	resp := svc.Search(context.Background(), "nginx", 5)
+	if resp.Errors != nil {
+		t.Fatalf("兜底成功不应报错: %v", resp.Errors)
+	}
+	if len(resp.Results) != 1 {
+		t.Fatalf("结果数 = %d, 期望 1", len(resp.Results))
+	}
+	got := resp.Results[0]
+	if got.Name != "library/nginx" || !got.Official || got.Stars != 20000 || got.Pulls != 1000000 {
+		t.Errorf("兜底结果字段映射不对: %+v", got)
+	}
+	if got.Source != "hub" || got.Group != "dockerhub" {
+		t.Errorf("兜底结果来源 = %s/%s", got.Source, got.Group)
+	}
+	if primaryHits.Load() != 1 || fallbackHits.Load() != 1 {
+		t.Errorf("请求次数 primary=%d fallback=%d, 期望各 1 次", primaryHits.Load(), fallbackHits.Load())
+	}
+	if svc.coolingDown("hub") {
+		t.Error("兜底成功后 hub 不应进入冷却")
+	}
+}
+
+// 挑战页偶尔会以 200 返回（请求被当成浏览器导航）：必须识别成挑战并走兜底，
+// 不能按 JSON 解析失败草草收场。
+func TestHubSearchFallsBackOnHTMLChallengeWithStatusOK(t *testing.T) {
+	const challengeHTML = `<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body></body></html>`
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, challengeHTML)
+	}))
+	defer primary.Close()
+
+	var fallbackHits atomic.Int64
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		io.WriteString(w, `{"num_results":1,"results":[{"name":"nginx","description":"Official build of Nginx.","star_count":20000,"pull_count":1000000,"is_official":true}]}`)
+	}))
+	defer fallback.Close()
+
+	stubSources(t, primary, nil)
+	hubSearchFallbackURL = fallback.URL + "/v1/search"
+
+	svc := New(nil, 3*time.Second, []string{"hub"}, false, discardLogger(), WithHubClient(primary.Client()))
+	resp := svc.Search(context.Background(), "nginx", 5)
+	if resp.Errors != nil || len(resp.Results) != 1 {
+		t.Fatalf("200 挑战页也应触发兜底: errors=%v results=%d", resp.Errors, len(resp.Results))
+	}
+	if fallbackHits.Load() != 1 {
+		t.Errorf("兜底请求次数 = %d, 期望 1", fallbackHits.Load())
+	}
+	if svc.coolingDown("hub") {
+		t.Error("兜底成功后 hub 不应进入冷却")
+	}
+}
+
+// 200 挑战页的错误信息同样要短，并且能被兜底逻辑识别。
+func TestHTMLChallengeWithStatusOKIsRecognized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>...</body></html>`)
+	}))
+	defer srv.Close()
+
+	svc := New(nil, time.Second, []string{"hub"}, false, discardLogger())
+	_, err := svc.fetchWith(context.Background(), srv.Client(), srv.URL, "application/json")
+	if err == nil {
+		t.Fatal("期望返回错误")
+	}
+	var se *statusError
+	if !errors.As(err, &se) || !se.challenge || se.code != http.StatusOK {
+		t.Fatalf("应识别为 200 人机校验: %#v", err)
+	}
+	if msg := err.Error(); strings.Contains(msg, "<html") || !strings.Contains(msg, "人机校验") {
+		t.Errorf("错误信息不合适: %q", msg)
+	}
+	if !shouldTryFallback(err) {
+		t.Error("200 人机校验应允许换备用端点")
+	}
+}
+
+// 主接口正常时不应触发兜底请求。
+func TestHubSearchNoFallbackOnSuccess(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"count":1,"results":[{"repo_name":"library/nginx","short_description":"x","star_count":1,"pull_count":1}]}`)
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("主接口成功时不应请求兜底接口")
+	}))
+	defer fallback.Close()
+
+	stubSources(t, primary, nil)
+	hubSearchFallbackURL = fallback.URL + "/v1/search"
+
+	svc := New(nil, 3*time.Second, []string{"hub"}, false, discardLogger(), WithHubClient(primary.Client()))
+	resp := svc.Search(context.Background(), "nginx", 5)
+	if resp.Errors != nil || len(resp.Results) != 1 {
+		t.Fatalf("搜索失败: errors=%v results=%d", resp.Errors, len(resp.Results))
+	}
+}
+
+// 标签接口被人机校验拦截时，应改用 registry.hub.docker.com 备用主机。
+func TestHubTagsFallBackOnCloudflareChallenge(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/tags/") {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `<html><head><title>Just a moment...</title></head></html>`)
+			return
+		}
+		io.WriteString(w, `{"count":1,"results":[{"repo_name":"library/nginx","short_description":"x","star_count":1,"pull_count":1}]}`)
+	}))
+	defer primary.Close()
+
+	var fallbackHits atomic.Int64
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		io.WriteString(w, `{"results":[{"name":"1.27.0","last_updated":"2026-11-01T00:00:00Z"},{"name":"latest","last_updated":"2026-11-02T00:00:00Z"}]}`)
+	}))
+	defer fallback.Close()
+
+	stubSources(t, primary, nil)
+	hubTagFallbackURL = fallback.URL + "/v2/repositories/"
+
+	svc := New(nil, 3*time.Second, []string{"hub"}, true, discardLogger(),
+		WithHubClient(primary.Client()), WithTags(true))
+	resp := svc.Search(context.Background(), "nginx", 5)
+	if resp.Errors != nil || len(resp.Results) != 1 {
+		t.Fatalf("搜索失败: errors=%v results=%d", resp.Errors, len(resp.Results))
+	}
+	got := resp.Results[0]
+	if fallbackHits.Load() != 1 {
+		t.Errorf("标签兜底请求次数 = %d, 期望 1", fallbackHits.Load())
+	}
+	// pickNewestTag 只认版本号，latest 这类浮动标签不参与。
+	if got.LatestTag != "1.27.0" {
+		t.Errorf("最新标签 = %q, 期望 1.27.0", got.LatestTag)
+	}
+	if got.Updated != "2026-11-02T00:00:00Z" {
+		t.Errorf("更新时间 = %q, 期望取自兜底标签接口", got.Updated)
+	}
+}
+
+// 只有端点明确拒绝/不可用才切换端点；网络错误与 4xx 客户端错误不重试。
+func TestShouldTryFallback(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"人机校验", &statusError{code: http.StatusForbidden, challenge: true}, true},
+		{"403", &statusError{code: http.StatusForbidden}, true},
+		{"429", &statusError{code: http.StatusTooManyRequests}, true},
+		{"502", &statusError{code: http.StatusBadGateway}, true},
+		{"503", &statusError{code: http.StatusServiceUnavailable}, true},
+		{"504", &statusError{code: http.StatusGatewayTimeout}, true},
+		{"401 凭据问题不换端点", &statusError{code: http.StatusUnauthorized}, false},
+		{"404 不换端点", &statusError{code: http.StatusNotFound}, false},
+		{"网络错误不换端点", fmt.Errorf("dial tcp: timeout"), false},
+		{"包装后的挑战", fmt.Errorf("fetch: %w", &statusError{code: http.StatusForbidden, challenge: true}), true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := shouldTryFallback(c.err); got != c.want {
+				t.Errorf("shouldTryFallback = %v, 期望 %v", got, c.want)
+			}
+		})
+	}
+}
+
+// 人机校验页的错误信息要保持简短，不能把整段 HTML 塞进接口和日志。
+func TestCloudflareChallengeErrorMessageIsShort(t *testing.T) {
+	svc := New(nil, time.Second, []string{"hub"}, false, discardLogger())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `<html><head><title>Just a moment...</title><script src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x.js"></script></head><body>...</body></html>`)
+	}))
+	defer srv.Close()
+	_, err := svc.fetchWith(context.Background(), srv.Client(), srv.URL, "application/json")
+	if err == nil {
+		t.Fatal("期望返回错误")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "<html") || strings.Contains(msg, "challenge-platform") {
+		t.Errorf("错误信息不应包含 HTML: %q", msg)
+	}
+	if !strings.Contains(msg, "人机校验") {
+		t.Errorf("错误信息应说明是人机校验: %q", msg)
 	}
 }

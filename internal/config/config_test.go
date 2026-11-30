@@ -663,3 +663,34 @@ func TestFreshnessConfigDefaults(t *testing.T) {
 		t.Error("过短的 freshnessTTL 应被拒绝")
 	}
 }
+
+// Docker Hub 分组按组名或官方 registry 地址识别：改名后搜索代理/账号不应失效。
+func TestGroupConfigIsDockerHub(t *testing.T) {
+	cases := []struct {
+		name  string
+		group GroupConfig
+		want  bool
+	}{
+		{"默认组名", GroupConfig{Name: "dockerhub"}, true},
+		{"旧组名", GroupConfig{Name: "hub"}, true},
+		{"改名但含官方源", GroupConfig{
+			Name:      "mirror-docker",
+			Upstreams: []UpstreamConfig{{Name: "official", URL: "https://registry-1.docker.io"}},
+		}, true},
+		{"改名但官方源带尾斜杠", GroupConfig{
+			Name:      "docker",
+			Upstreams: []UpstreamConfig{{Name: "official", URL: "HTTPS://Registry-1.Docker.IO/"}},
+		}, true},
+		{"其他分组", GroupConfig{
+			Name:      "ghcr",
+			Upstreams: []UpstreamConfig{{Name: "official", URL: "https://ghcr.io"}},
+		}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.group.IsDockerHub(); got != c.want {
+				t.Errorf("IsDockerHub = %v, 期望 %v", got, c.want)
+			}
+		})
+	}
+}

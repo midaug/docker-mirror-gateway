@@ -168,6 +168,31 @@ type GroupConfig struct {
 	Upstreams []UpstreamConfig `yaml:"upstreams"`
 }
 
+// IsDockerHub 报告该分组是否面向 Docker Hub。
+//
+// 默认组名是 dockerhub（兼容旧名 hub）；用户改过组名时按官方 registry
+// 地址识别，避免搜索的代理与账号配置因为组名不同而静默失效。
+func (g GroupConfig) IsDockerHub() bool {
+	if g.Name == "dockerhub" || g.Name == "hub" {
+		return true
+	}
+	for _, u := range g.Upstreams {
+		if isDockerHubRegistryURL(u.URL) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDockerHubRegistryURL 报告地址是否为 Docker Hub 官方 registry。
+func isDockerHubRegistryURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, "registry-1.docker.io")
+}
+
 // GroupNotifyConfig 是分组级监控通知。
 type GroupNotifyConfig struct {
 	// Enabled 在该分组启用监控通知（还要满足 notify.enabled）。

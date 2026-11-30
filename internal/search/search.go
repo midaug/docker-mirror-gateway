@@ -10,6 +10,7 @@
 package search
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,8 +70,14 @@ const (
 
 // 搜索接口地址。变量而非常量，便于测试指向本地假服务。
 var (
-	hubSearchURL         = "https://hub.docker.com/v2/search/repositories/"
+	hubSearchURL = "https://hub.docker.com/v2/search/repositories/"
+	// hubSearchFallbackURL 是 docker CLI `docker search` 使用的旧版索引接口。
+	// hub.docker.com 会对非浏览器客户端弹 Cloudflare 人机校验（"Just a moment..."），
+	// 而 index.docker.io 是给 API 客户端用的，不会做 JS 校验，作为兜底路径。
+	hubSearchFallbackURL = "https://index.docker.io/v1/search"
 	hubTagURL            = "https://hub.docker.com/v2/repositories/"
+	// hubTagFallbackURL 是标签接口的备用主机，数据与 hub.docker.com 相同。
+	hubTagFallbackURL    = "https://registry.hub.docker.com/v2/repositories/"
 	quaySearchURL        = "https://quay.io/api/v1/find/repositories"
 	quayRepositoryTagURL = "https://quay.io/api/v1/repository/%s/%s/tag/?limit=50&onlyActiveTags=true&page=1"
 	mcrCatalogURL        = "https://mcr.microsoft.com/v2/_catalog"
@@ -164,6 +171,9 @@ type Service struct {
 	mu       sync.Mutex
 	down     map[string]time.Time     // 来源 -> 失败冷却到期时间
 	downCool map[string]time.Duration // 来源 -> 本次实际冷却时长（用于日志/状态）
+
+	// fallbackOnce 让"主接口被人机校验、已启用兜底"只提示一次，避免刷日志。
+	fallbackOnce sync.Once
 
 	tagMu    sync.Mutex
 	tagCache map[string]tagInfo // 来源/仓库 -> 最新标签信息
@@ -473,10 +483,16 @@ func truncateWithSourceFloor(results []Result, limit int) []Result {
 //
 // 限流/鉴权（401/403/429）说明来源本身是通的、只是这次被拒，用长冷却会让
 // 一个偶发 403 把来源静默下线五分钟——用户看到的就是"一直没有结果"。
+// Cloudflare 人机校验同理（且可能以 200 返回），也走短冷却。
 // 5xx 介于两者之间；网络错误（超时、连接失败）才用默认的长冷却。
 func cooldownFor(err error) time.Duration {
 	var se *statusError
 	if errors.As(err, &se) {
+		// 人机校验是端点/出口 IP 维度的临时拦截，挑战页也可能以 200 返回；
+		// 按状态码分级会掉进默认的 5 分钟长冷却，这里统一用短冷却。
+		if se.challenge {
+			return rateLimitCooldown
+		}
 		switch {
 		case se.code == http.StatusUnauthorized || se.code == http.StatusForbidden || se.code == http.StatusTooManyRequests:
 			return rateLimitCooldown
@@ -552,6 +568,28 @@ type hubResult struct {
 }
 
 func (s *Service) searchHub(ctx context.Context, query string, limit int) ([]Result, error) {
+	out, err := s.searchHubV2(ctx, query, limit)
+	if err == nil {
+		return out, nil
+	}
+	if !shouldTryFallback(err) {
+		return nil, err
+	}
+	// hub.docker.com 对非浏览器客户端会弹 Cloudflare 人机校验（2026 年起越来越常见，
+	// 尤其容器/机房出口 IP）。docker CLI 走的 index.docker.io/v1/search 是给 API
+	// 客户端用的，不会做 JS 校验，这里换过去通常能正常拿到结果。
+	legacy, legacyErr := s.searchHubLegacy(ctx, query, limit)
+	if legacyErr != nil {
+		return nil, fmt.Errorf("Docker Hub 搜索失败（%v）；旧版索引接口兜底也失败: %w", err, legacyErr)
+	}
+	s.fallbackOnce.Do(func() {
+		s.log.Warn("Docker Hub 主搜索接口被拦截，已自动改用旧版索引接口", "reason", err)
+	})
+	return legacy, nil
+}
+
+// searchHubV2 走 hub.docker.com 的 v2 搜索接口。
+func (s *Service) searchHubV2(ctx context.Context, query string, limit int) ([]Result, error) {
 	q := url.Values{}
 	q.Set("query", query)
 	q.Set("page_size", strconv.Itoa(limit))
@@ -590,6 +628,57 @@ func (s *Service) searchHub(ctx context.Context, query string, limit int) ([]Res
 			Pulls:       item.PullCount,
 			Official:    item.IsOfficial,
 			Updated:     normalizeTime(item.LastUpdated),
+			URL:         repoURL("hub", name, item.IsOfficial),
+		})
+	}
+	return out, nil
+}
+
+// hubLegacyResponse 是 index.docker.io/v1/search 的响应结构（docker CLI 旧接口）。
+type hubLegacyResponse struct {
+	Results []struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		StarCount   int    `json:"star_count"`
+		PullCount   int64  `json:"pull_count"`
+		IsOfficial  bool   `json:"is_official"`
+	} `json:"results"`
+}
+
+// searchHubLegacy 走 docker CLI 使用的旧版索引接口。
+// 它不返回最后更新时间，标签补查会补上；其余字段与 v2 接口等价。
+func (s *Service) searchHubLegacy(ctx context.Context, query string, limit int) ([]Result, error) {
+	q := url.Values{}
+	q.Set("q", query)
+	q.Set("n", strconv.Itoa(limit))
+	q.Set("page", "1")
+	endpoint := hubSearchFallbackURL + "?" + q.Encode()
+
+	body, err := s.fetchWith(ctx, s.hubHTTPClient(), endpoint, "application/json")
+	if err != nil {
+		return nil, err
+	}
+	var payload hubLegacyResponse
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("解析 Docker Hub 旧版搜索响应失败: %w", err)
+	}
+	out := make([]Result, 0, len(payload.Results))
+	for _, item := range payload.Results {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		if !strings.Contains(name, "/") {
+			name = "library/" + name
+		}
+		out = append(out, Result{
+			Source:      "hub",
+			Group:       "dockerhub",
+			Name:        name,
+			Description: cleanDescription(item.Description),
+			Stars:       item.StarCount,
+			Pulls:       item.PullCount,
+			Official:    item.IsOfficial,
 			URL:         repoURL("hub", name, item.IsOfficial),
 		})
 	}
@@ -786,8 +875,12 @@ func (s *Service) fetchHubTags(ctx context.Context, name string) (tagInfo, error
 	if !strings.Contains(name, "/") {
 		name = "library/" + name
 	}
-	endpoint := hubTagURL + name + "/tags/?page_size=100"
-	body, err := s.fetchWith(ctx, s.hubHTTPClient(), endpoint, "application/json")
+	body, err := s.fetchWith(ctx, s.hubHTTPClient(), hubTagURL+name+"/tags/?page_size=100", "application/json")
+	if err != nil && shouldTryFallback(err) {
+		// 搜索主接口被 Cloudflare 拦截时，标签接口大概率同样被拦，
+		// registry.hub.docker.com 是同一份数据的备用主机。
+		body, err = s.fetchWith(ctx, s.hubHTTPClient(), hubTagFallbackURL+name+"/tags/?page_size=100", "application/json")
+	}
 	if err != nil {
 		return tagInfo{}, err
 	}
@@ -1192,9 +1285,16 @@ func (s *Service) fetch(ctx context.Context, endpoint, accept string) ([]byte, e
 type statusError struct {
 	code int
 	msg  string
+	// challenge 标记响应是 Cloudflare 的人机校验页。这类响应说明端点对
+	// 当前客户端/出口 IP 启用了风控，换一个对 API 客户端友好的端点才能解决。
+	challenge bool
 }
 
 func (e *statusError) Error() string {
+	if e.challenge {
+		// 挑战页可能以 403 或 200 返回，错误里统一按语义描述，避免"HTTP 200 失败"的歧义。
+		return fmt.Sprintf("Cloudflare 人机校验（Just a moment，HTTP %d）", e.code)
+	}
 	if e.msg != "" {
 		return fmt.Sprintf("上游返回 HTTP %d: %s", e.code, e.msg)
 	}
@@ -1209,6 +1309,7 @@ func (s *Service) fetchWith(ctx context.Context, client *http.Client, endpoint, 
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", accept)
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -1218,7 +1319,64 @@ func (s *Service) fetchWith(ctx context.Context, client *http.Client, endpoint, 
 		// 读一点响应体：403/429 通常带限流说明（如 Docker Hub 的 rate limit），
 		// 写进错误里才能在日志/接口上一眼看出原因，而不是只看到裸状态码。
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		// Cloudflare 对挑战响应会带 cf-mitigated: challenge，响应体里则是
+		// "Just a moment..." 页面；两者任一命中都按人机校验处理。
+		if isCloudflareChallenge(body) || strings.EqualFold(resp.Header.Get("cf-mitigated"), "challenge") {
+			// 人机校验页是一大段 HTML，直接塞进错误会把日志和接口刷满。
+			return nil, &statusError{code: resp.StatusCode, msg: "Cloudflare 人机校验（Just a moment）", challenge: true}
+		}
 		return nil, &statusError{code: resp.StatusCode, msg: strings.TrimSpace(string(body))}
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	// 少数情况下 Cloudflare 会用 200 返回挑战页（请求被当成浏览器导航时）。
+	// 这类响应按 JSON 解析只会得到 "invalid character '<'"，不单独识别就会
+	// 绕过兜底逻辑，用户看到的是一条莫名其妙的解析错误。
+	if isHTMLBody(resp.Header.Get("Content-Type"), body) && isCloudflareChallenge(body) {
+		return nil, &statusError{code: resp.StatusCode, msg: "Cloudflare 人机校验（Just a moment）", challenge: true}
+	}
+	return body, nil
+}
+
+// isHTMLBody 判断响应是否为 HTML 页面（看 Content-Type 或正文开头）。
+// 只在需要区分"JSON 接口返回了网页"时使用，避免对 JSON 响应做无谓扫描。
+func isHTMLBody(contentType string, body []byte) bool {
+	if strings.Contains(strings.ToLower(contentType), "text/html") {
+		return true
+	}
+	head := bytes.TrimSpace(body)
+	if len(head) > 64 {
+		head = head[:64]
+	}
+	head = bytes.ToLower(head)
+	return bytes.HasPrefix(head, []byte("<!doctype html")) || bytes.HasPrefix(head, []byte("<html"))
+}
+
+// isCloudflareChallenge 判断响应体是否为 Cloudflare 的人机校验页。
+// 特征：Cloudflare 挑战页固定带 "Just a moment..." 标题和 challenges.cloudflare.com 脚本域。
+func isCloudflareChallenge(body []byte) bool {
+	return bytes.Contains(body, []byte("Just a moment")) ||
+		bytes.Contains(body, []byte("challenges.cloudflare.com"))
+}
+
+// shouldTryFallback 报告主端点失败后是否值得换备用端点重试。
+//
+// 只对"端点明确拒绝/不可用"的响应重试：Cloudflare 人机校验、限流和 5xx
+// 都只影响当前端点；网络错误（超时、DNS）换端点通常也没预算，不重试。
+func shouldTryFallback(err error) bool {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	if se.challenge {
+		return true
+	}
+	switch se.code {
+	case http.StatusForbidden, http.StatusTooManyRequests,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }

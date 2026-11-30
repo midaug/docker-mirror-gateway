@@ -44,6 +44,9 @@ dockerproxy 等源对不存在的 manifest/blob 返回 500，但 body 里带 `MA
 **配置了 adminAddr 后，拉取端口访问控制台是 404**
 预期行为，控制台与管理接口只在管理端口。
 
+**搜索里 Docker Hub 没有结果，提示 `Cloudflare 人机校验（Just a moment）`**
+`hub.docker.com` 对非浏览器客户端启用了 Cloudflare 风控，容器、机房、共享出口 IP 很容易被拦。网关会自动改用 `docker search` 使用的旧版索引接口 `index.docker.io/v1/search`（不做 JS 校验），标签补查改用 `registry.hub.docker.com`，一般无需处理；日志只在第一次提示「已自动改用旧版索引接口」。两个端点都被拦时，给 `dockerhub` 官方源配一个能出网的 `proxy`（搜索复用同一条代理），或临时减少 `search.sources`。
+
 **群晖 Docker / NAS 面板里的镜像搜索没有结果**
 群晖 Docker（DSM / Container Manager）的注册表搜索走的是 Docker Registry v1 的 `GET /v1/search?q=...`。网关已兼容该接口，结果来自与控制台相同的多源搜索（`search.sources`），返回 `num_results` / `results` 结构；`n`、`page` 参数照常生效。搜索没有结果时依次确认：`search.enabled` 没有被关掉（关掉时该接口返回 404）、客户端 IP 在 `access` 白名单内、网关日志里 `path=/v1/search` 的请求确实到达。
 

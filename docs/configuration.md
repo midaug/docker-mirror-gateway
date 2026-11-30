@@ -191,9 +191,11 @@ groups:
 
 代理只作用于配置它的那个上游，改不了整个分组的走向：组内仍然按速度（或 `priority`）选源，挂了代理的官方源通常比境内加速源慢，只有在 `latest` 更新（`selection.preferFresh`）或其它源不可用时才会被选中。想让某个分组固定走代理，把组内其他上游删掉，或把 `selection.strategy` 改成 `priority` 并给它最小的 `priority`。
 
-控制台的 Docker Hub 搜索会优先使用显式配了代理的上游，因为 `hub.docker.com` 在境内通常只有代理能访问；Quay、MCR 仍走默认直连。
+控制台的 Docker Hub 搜索会优先使用显式配了代理的上游，因为 `hub.docker.com` 在境内通常只有代理能访问；Docker Hub 分组按组名（`dockerhub` / `hub`）或组内 `registry-1.docker.io` 官方源识别，改过组名也能取到。Quay、MCR 仍走默认直连。
 
-如果 Docker Hub 官方源（组名 `dockerhub` / `hub`）配了 `username` + `password`（密码或 PAT，且 `auth` 为默认的 `config`），搜索会自动用它换取 API token 并带上，享受认证用户的限流配额——匿名搜索按出口 IP 限流，共享代理出口容易返回 403。换 token 失败时自动降级为匿名，不影响搜索；`auth: passthrough` 的源没有配置账号，不参与。
+如果 Docker Hub 官方源（组名 `dockerhub` / `hub`，或组内有 `registry-1.docker.io` 的官方源——改过组名也能识别）配了 `username` + `password`（密码或 PAT，且 `auth` 为默认的 `config`），搜索会自动用它换取 API token 并带上，享受认证用户的限流配额——匿名搜索按出口 IP 限流，共享代理出口容易返回 403。换 token 失败时自动降级为匿名，不影响搜索；`auth: passthrough` 的源没有配置账号，不参与。
+
+`hub.docker.com` 会对容器、机房、共享出口 IP 的 API 客户端返回 Cloudflare 人机校验页（`Just a moment...`，HTTP 403）。搜索遇到这类响应会自动改用 `docker search` 使用的旧版索引接口 `index.docker.io/v1/search`（该接口不做 JS 校验），标签补查改用 `registry.hub.docker.com`，日志只在首次提示「已自动改用旧版索引接口」。两个端点都被拦时，给官方源配一个能出网的 `proxy`——搜索会复用这条代理。
 
 控制台的 `/api/v1/search` 与拉取端口兼容的 `/v1/search`（Registry v1）共用这套配置、来源与超时；`search.enabled=false` 时两者都返回 404。
 

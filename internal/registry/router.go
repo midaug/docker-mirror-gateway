@@ -41,6 +41,9 @@ type Group struct {
 	Library  string
 	Probe    string
 	Pool     *Pool
+	// DockerHub 标记该分组面向 Docker Hub（按组名或官方 registry 地址识别），
+	// 搜索客户端与账号配置只从这类分组里取。
+	DockerHub bool
 }
 
 // RepoFor 按本分组的命名空间规则补全仓库名。
@@ -156,14 +159,15 @@ func NewRouter(cfg *config.Config, log *slog.Logger, m *metrics.Collector) (*Rou
 			return nil, fmt.Errorf("初始化分组 %q 失败: %w", gc.Name, err)
 		}
 		g := &Group{
-			Name:     gc.Name,
-			Priority: gc.Priority,
-			Aliases:  gc.Aliases,
-			Hosts:    gc.Hosts,
-			Default:  gc.Default,
-			Library:  gc.LibraryNamespace,
-			Probe:    gc.ProbeRepo,
-			Pool:     pool,
+			Name:      gc.Name,
+			Priority:  gc.Priority,
+			Aliases:   gc.Aliases,
+			Hosts:     gc.Hosts,
+			Default:   gc.Default,
+			Library:   gc.LibraryNamespace,
+			Probe:     gc.ProbeRepo,
+			Pool:      pool,
+			DockerHub: gc.IsDockerHub(),
 		}
 		if notifier != nil && gc.Notify.Enabled && gc.Notify.MinHealthy > 0 {
 			pool.SetNotifier(notifier.Evaluate)
@@ -799,12 +803,13 @@ func hostOnly(hostport string) string {
 
 // SearchClient 返回访问外部搜索接口用的 HTTP 客户端。
 //
-// 优先复用 dockerhub 分组里健康上游的客户端：这些源往往配了代理，
-// 而 hub.docker.com 在国内通常直连不通。没有可用上游时返回 nil，
-// 调用方退回默认客户端。
+// 优先复用 Docker Hub 分组里健康上游的客户端：这些源往往配了代理，
+// 而 hub.docker.com 在国内通常直连不通。分组识别与 ProxiedSearchClient
+// 一致（组名或官方 registry 地址），改过组名也能取到。
+// 没有可用上游时返回 nil，调用方退回默认客户端。
 func (r *Router) SearchClient() *http.Client {
 	for _, g := range r.groups {
-		if g.Name != "dockerhub" && g.Name != "hub" {
+		if !g.DockerHub {
 			continue
 		}
 		if g.Pool == nil {
@@ -822,13 +827,14 @@ func (r *Router) SearchClient() *http.Client {
 	return nil
 }
 
-// ProxiedSearchClient 返回 dockerhub 分组里显式配置了代理的上游客户端。
+// ProxiedSearchClient 返回 Docker Hub 分组里显式配置了代理的上游客户端。
 //
 // 镜像加速源只代理 registry 路径，访问 hub.docker.com 这类外部接口会直接超时；
-// 想把 Hub 搜索走通，只能用挂在代理后面的那个上游。没有这样的上游时返回 nil。
+// 想把 Hub 搜索走通，只能用挂在代理后面的那个上游。分组按组名或官方 registry
+// 地址识别（见 Group.DockerHub），用户改过组名也能取到。没有这样的上游时返回 nil。
 func (r *Router) ProxiedSearchClient() *http.Client {
 	for _, g := range r.groups {
-		if g.Name != "dockerhub" && g.Name != "hub" {
+		if !g.DockerHub {
 			continue
 		}
 		if g.Pool == nil {
