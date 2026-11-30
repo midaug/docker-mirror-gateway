@@ -169,6 +169,47 @@ func TestStripLibraryNamespace(t *testing.T) {
 	}
 }
 
+func TestSearchRanksExactRepositoryFirst(t *testing.T) {
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Hub 会把精确仓库放第一条，后面跟着大量高热度长尾。
+		io.WriteString(w, `{"results":[
+			{"repo_name":"midaug/docker-mirror-gateway","pull_count":709},
+			{"repo_name":"docker/dockerfile","star_count":9999,"pull_count":9999999},
+			{"repo_name":"rancher/mirrored-pause","star_count":8888,"pull_count":8888888}
+		]}`)
+	}))
+	defer hub.Close()
+	stubSources(t, hub, nil)
+
+	svc := New(nil, 3*time.Second, []string{"hub"}, false, discardLogger())
+	resp := svc.Search(context.Background(), "midaug/docker-mirror-gateway", 10)
+
+	if len(resp.Results) == 0 || resp.Results[0].Name != "midaug/docker-mirror-gateway" {
+		t.Fatalf("完整仓库名应排第一，got %+v", resp.Results)
+	}
+}
+
+func TestNameRelevance(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		want  int
+	}{
+		{"midaug/docker-mirror-gateway", "midaug/docker-mirror-gateway", 0},
+		{"midaug/docker-mirror-gateway-extra", "midaug/docker-mirror-gateway", 1},
+		{"library/nginx", "nginx", 3},
+		{"midaug/kibana", "midaug", 3},
+		{"nginxinc/nginx-unprivileged", "nginx", 3},
+		{"anything", "", 3},
+	}
+	for _, c := range cases {
+		if got := nameRelevance(c.name, c.query); got != c.want {
+			t.Errorf("nameRelevance(%q, %q) = %d, 期望 %d", c.name, c.query, got, c.want)
+		}
+	}
+}
+
 func TestSearchPartialFailure(t *testing.T) {
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)

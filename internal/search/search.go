@@ -146,6 +146,8 @@ type Result struct {
 	// 用于在热度相同时保留各来源自己的相关性排序。
 	sourceRank int
 	order      int
+	// relevance 是查询词与仓库名的匹配程度，越小越相关；精确仓库名排最前。
+	relevance int
 }
 
 // Response 是一次搜索的汇总结果。
@@ -423,12 +425,17 @@ func (s *Service) search(ctx context.Context, query string, limit int, enrichFie
 		for i := range out.results {
 			out.results[i].sourceRank = sourceRank[out.source]
 			out.results[i].order = i
+			out.results[i].relevance = nameRelevance(out.results[i].Name, searchName)
 		}
 		resp.Results = append(resp.Results, out.results...)
 	}
-	// 先按热度排序：官方、Star、拉取量，最后保留各来源自身的相关性顺序。
+	// 先按匹配度：搜索词就是完整仓库名时，精确命中的仓库必须排最前。
+	// 再按热度排序：官方、Star、拉取量，最后保留各来源自身的相关性顺序。
 	sort.SliceStable(resp.Results, func(i, j int) bool {
 		a, b := resp.Results[i], resp.Results[j]
+		if a.relevance != b.relevance {
+			return a.relevance < b.relevance
+		}
 		if a.Official != b.Official {
 			return a.Official
 		}
@@ -1070,6 +1077,30 @@ func compareVersion(a, b []int) int {
 		}
 	}
 	return 0
+}
+
+// nameRelevance 给带命名空间的查询排相关度，越小越靠前：
+//
+//	0：查询词就是完整仓库名（owner/repo）
+//	1：仓库名以查询词开头（midaug/docker 匹配 midaug/docker-mirror-gateway）
+//	3：其余（含普通关键词查询，保持原有的热度排序）
+//
+// Hub 的关键词搜索会把 owner/repo 的精确结果放在第一条，但后面跟着大量
+// 同名长尾；如果直接按 Star/拉取量重排，精确匹配会被挤到十几名开外，
+// 群晖这类只展示有限条目的客户端就「搜不到」了。
+func nameRelevance(name, query string) int {
+	n := strings.ToLower(name)
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" || !strings.Contains(q, "/") {
+		return 3
+	}
+	if n == q {
+		return 0
+	}
+	if strings.HasPrefix(n, q) {
+		return 1
+	}
+	return 3
 }
 
 // stripLibraryNamespace 去掉查询词前面的 Docker Hub 官方命名空间。
