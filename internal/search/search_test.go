@@ -1034,6 +1034,39 @@ func TestHTMLChallengeWithStatusOKIsRecognized(t *testing.T) {
 	}
 }
 
+// 主接口与兜底是两次串行请求：兜底必须拿独立的来源预算，
+// 否则主接口稍慢（真实 Cloudflare 经代理约 2 秒）就会把 4 秒预算耗尽。
+func TestHubFallbackHasOwnTimeoutBudget(t *testing.T) {
+	oldTimeout := sourceTimeout
+	sourceTimeout = time.Second
+	t.Cleanup(func() { sourceTimeout = oldTimeout })
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(600 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `<html><head><title>Just a moment...</title></head></html>`)
+	}))
+	defer primary.Close()
+
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(600 * time.Millisecond)
+		io.WriteString(w, `{"num_results":1,"results":[{"name":"nginx","description":"x","star_count":1,"pull_count":1,"is_official":true}]}`)
+	}))
+	defer fallback.Close()
+
+	stubSources(t, primary, nil)
+	hubSearchFallbackURL = fallback.URL + "/v1/search"
+
+	// 总预算 3 秒，0.6s 主接口 + 0.6s 兜底应能完成；没有独立预算时
+	// 兜底只剩 0.4s，会以 context deadline exceeded 失败。
+	svc := New(nil, 3*time.Second, []string{"hub"}, false, discardLogger())
+	resp := svc.Search(context.Background(), "nginx", 5)
+	if resp.Errors != nil || len(resp.Results) != 1 {
+		t.Fatalf("兜底应拿到独立预算: errors=%v results=%d", resp.Errors, len(resp.Results))
+	}
+}
+
 // 主接口正常时不应触发兜底请求。
 func TestHubSearchNoFallbackOnSuccess(t *testing.T) {
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

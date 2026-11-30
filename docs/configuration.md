@@ -195,7 +195,7 @@ groups:
 
 如果 Docker Hub 官方源（组名 `dockerhub` / `hub`，或组内有 `registry-1.docker.io` 的官方源——改过组名也能识别）配了 `username` + `password`（密码或 PAT，且 `auth` 为默认的 `config`），搜索会自动用它换取 API token 并带上，享受认证用户的限流配额——匿名搜索按出口 IP 限流，共享代理出口容易返回 403。换 token 失败时自动降级为匿名，不影响搜索；`auth: passthrough` 的源没有配置账号，不参与。
 
-`hub.docker.com` 会对容器、机房、共享出口 IP 的 API 客户端返回 Cloudflare 人机校验页（`Just a moment...`，HTTP 403）。搜索遇到这类响应会自动改用 `docker search` 使用的旧版索引接口 `index.docker.io/v1/search`（该接口不做 JS 校验），标签补查改用 `registry.hub.docker.com`，日志只在首次提示「已自动改用旧版索引接口」。两个端点都被拦时，给官方源配一个能出网的 `proxy`——搜索会复用这条代理。
+`hub.docker.com` 会对容器、机房、共享出口 IP 的 API 客户端返回 Cloudflare 人机校验页（`Just a moment...`，HTTP 403）。搜索遇到这类响应会自动改用 `docker search` 使用的旧版索引接口 `index.docker.io/v1/search`（该接口不做 JS 校验），标签补查改用 `registry.hub.docker.com`，日志只在首次提示「已自动改用旧版索引接口」。兜底是与主接口串行的第二次请求，`search.timeout` 不建议低于 `6s`（默认 `8s` 足够），否则可能来不及完成；两个端点都被拦时，给官方源配一个能出网的 `proxy`——搜索会复用这条代理。
 
 控制台的 `/api/v1/search` 与拉取端口兼容的 `/v1/search`（Registry v1）共用这套配置、来源与超时；`search.enabled=false` 时两者都返回 404。
 

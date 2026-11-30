@@ -32,9 +32,6 @@ const (
 	MaxLimit       = 50
 	defaultTimeout = 8 * time.Second
 	userAgent      = "docker-mirror-gateway/1.0"
-	// sourceTimeout 是单个来源的超时。总超时往往给到 8 秒，
-	// 但一个来源慢不该让用户干等——先返回能拿到的结果。
-	sourceTimeout = 4 * time.Second
 	// sourceCooldown 是来源失败后的默认冷却时间。hub.docker.com 在部分网络下
 	// 根本不通，冷却期内直接跳过，避免每次搜索都白等一轮超时。
 	sourceCooldown = 5 * time.Minute
@@ -70,6 +67,11 @@ const (
 
 // 搜索接口地址。变量而非常量，便于测试指向本地假服务。
 var (
+	// sourceTimeout 是单个来源的正常预算。总超时往往给到 8 秒，
+	// 但一个来源慢不该让用户干等——先返回能拿到的结果。
+	// 用变量是为了在测试里压缩到毫秒级，验证兜底的独立预算。
+	sourceTimeout = 4 * time.Second
+
 	hubSearchURL = "https://hub.docker.com/v2/search/repositories/"
 	// hubSearchFallbackURL 是 docker CLI `docker search` 使用的旧版索引接口。
 	// hub.docker.com 会对非浏览器客户端弹 Cloudflare 人机校验（"Just a moment..."），
@@ -359,7 +361,9 @@ func (s *Service) search(ctx context.Context, query string, limit int, enrichFie
 			)
 			switch src {
 			case "hub":
-				res, err = s.searchHub(srcCtx, searchName, limit)
+				// 第二个 ctx 是整次搜索的预算：主接口与旧版索引兜底是两次
+				// 串行请求，共用 4 秒来源预算时，各 2 秒就会在兜底上超时。
+				res, err = s.searchHub(srcCtx, ctx, searchName, limit)
 				// 缓存里的 token 被拒（过期/吊销）时，换一次新 token 重试。
 				// 否则一次 401 会让 Hub 进入 30 秒冷却，用户看到的是搜索
 				// 里突然没有 Hub 结果。刚换到的 token 也 401 就不再重试，
@@ -369,7 +373,7 @@ func (s *Service) search(ctx context.Context, query string, limit int, enrichFie
 					if errors.As(err, &se) && se.code == http.StatusUnauthorized {
 						s.hubAuth.invalidate()
 						if s.hubAuth.refresh(srcCtx) {
-							res, err = s.searchHub(srcCtx, searchName, limit)
+							res, err = s.searchHub(srcCtx, ctx, searchName, limit)
 						}
 					}
 				}
@@ -567,7 +571,12 @@ type hubResult struct {
 	LastUpdated      string `json:"last_updated"`
 }
 
-func (s *Service) searchHub(ctx context.Context, query string, limit int) ([]Result, error) {
+// searchHub 先走 hub.docker.com；被 Cloudflare 拦截时改用旧版索引接口。
+//
+// ctx 限制主接口的耗时（单个来源的预算），fallbackBase 是整次搜索的预算。
+// 兜底单独计时：主接口和兜底是两次串行请求，若共用 4 秒来源预算，
+// 实测各约 2 秒，兜底会稳定踩到 context deadline。
+func (s *Service) searchHub(ctx, fallbackBase context.Context, query string, limit int) ([]Result, error) {
 	out, err := s.searchHubV2(ctx, query, limit)
 	if err == nil {
 		return out, nil
@@ -578,7 +587,9 @@ func (s *Service) searchHub(ctx context.Context, query string, limit int) ([]Res
 	// hub.docker.com 对非浏览器客户端会弹 Cloudflare 人机校验（2026 年起越来越常见，
 	// 尤其容器/机房出口 IP）。docker CLI 走的 index.docker.io/v1/search 是给 API
 	// 客户端用的，不会做 JS 校验，这里换过去通常能正常拿到结果。
-	legacy, legacyErr := s.searchHubLegacy(ctx, query, limit)
+	fallbackCtx, cancel := context.WithTimeout(fallbackBase, sourceTimeout)
+	defer cancel()
+	legacy, legacyErr := s.searchHubLegacy(fallbackCtx, query, limit)
 	if legacyErr != nil {
 		return nil, fmt.Errorf("Docker Hub 搜索失败（%v）；旧版索引接口兜底也失败: %w", err, legacyErr)
 	}
