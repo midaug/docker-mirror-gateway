@@ -1035,11 +1035,6 @@ func (p *Proxy) ServeTags(w http.ResponseWriter, r *http.Request, name string) {
 // maxCatalogPage 是 /v2/_catalog 单页返回的仓库数上限。
 const maxCatalogPage = 1000
 
-// ServeCatalog 处理 /v2/_catalog：按名称排序列出拉取记录中出现过的仓库。
-//
-// 网关是拉取代理，无法枚举上游全部仓库；这里把「本地见过的仓库」当作目录，
-// 让依赖 _catalog 的第三方 UI 能正常浏览，而不是收到 404。
-// 支持 Registry v2 规范的 n / last 分页。
 // SetCatalogExpander 注入 catalog 补全函数。
 //
 // 参数是 catalog 里属于 Docker Hub 分组的仓库名，返回值是要额外列出的
@@ -1048,6 +1043,11 @@ func (p *Proxy) SetCatalogExpander(fn func(context.Context, []string) []string) 
 	p.catalogExpander = fn
 }
 
+// ServeCatalog 处理 /v2/_catalog：按名称排序列出拉取记录中出现过的仓库。
+//
+// 网关是拉取代理，无法枚举上游全部仓库；这里把「本地见过的仓库」当作目录，
+// 让依赖 _catalog 的第三方 UI 能正常浏览，而不是收到 404。
+// 支持 Registry v2 规范的 n / last 分页。
 func (p *Proxy) ServeCatalog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeMethodNotAllowed(w, "GET, HEAD")
@@ -1066,7 +1066,8 @@ func (p *Proxy) ServeCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 
 	repos, hubRepos := p.knownRepositories()
-	if p.catalogExpander != nil && len(hubRepos) > 0 {
+	// HEAD 不返回正文，没必要为它触发一轮上游补全。
+	if r.Method == http.MethodGet && p.catalogExpander != nil && len(hubRepos) > 0 {
 		if extra := p.catalogExpander(r.Context(), hubRepos); len(extra) > 0 {
 			repos = mergeRepositories(repos, extra)
 		}
