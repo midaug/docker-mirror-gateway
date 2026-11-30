@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -34,7 +32,13 @@ const (
 
 // hubRepoListURL 是「列出某个命名空间下的仓库」的接口。变量便于测试指向
 // 本地假服务；正式地址与搜索接口同主机，能复用代理和账号 token。
-var hubRepoListURL = "https://hub.docker.com/v2/repositories/"
+var (
+	hubRepoListURL = "https://hub.docker.com/v2/repositories/"
+	// hubRepoListFallbackURL 是同一份数据的备用主机。hub.docker.com 对被
+	// Cloudflare 风控的出口 IP 会返回人机校验页，registry.hub.docker.com
+	// 走同一套 API、不做 JS 校验，与搜索/标签接口的兜底保持一致。
+	hubRepoListFallbackURL = "https://registry.hub.docker.com/v2/repositories/"
+)
 
 // namespaceEntry 缓存一个命名空间的仓库列表。
 type namespaceEntry struct {
@@ -160,30 +164,35 @@ func (s *Service) cacheNamespace(namespace string, entry namespaceEntry) {
 }
 
 // fetchNamespaceRepos 分页拉取命名空间下的仓库，最多 catalogNamespaceMaxRepos 个。
+//
+// 主接口被 Cloudflare 拦截时换备用主机重试：与搜索、标签补查走同一套兜底，
+// 否则出口 IP 被风控时 catalog 补全会静默失效。
 func (s *Service) fetchNamespaceRepos(ctx context.Context, namespace string) ([]string, error) {
-	current := fmt.Sprintf("%s%s/?page_size=%d", hubRepoListURL, url.PathEscape(namespace), catalogNamespacePageSize)
+	repos, err := s.fetchNamespaceReposFrom(ctx, hubRepoListURL, namespace)
+	if err == nil || !shouldTryFallback(err) {
+		return repos, err
+	}
+	fallback, fbErr := s.fetchNamespaceReposFrom(ctx, hubRepoListFallbackURL, namespace)
+	if fbErr != nil {
+		return repos, fmt.Errorf("仓库列表主接口不可用（%v）；备用主机也失败: %w", err, fbErr)
+	}
+	s.catalogFallbackOnce.Do(func() {
+		s.log.Warn("Docker Hub 仓库列表被拦截，已自动改用备用主机", "reason", err)
+	})
+	return fallback, nil
+}
+
+// fetchNamespaceReposFrom 从指定主机分页拉取命名空间下的仓库。
+func (s *Service) fetchNamespaceReposFrom(ctx context.Context, base, namespace string) ([]string, error) {
+	current := fmt.Sprintf("%s%s/?page_size=%d", base, url.PathEscape(namespace), catalogNamespacePageSize)
 	client := s.hubHTTPClient()
 	repos := make([]string, 0, catalogNamespacePageSize)
 	for current != "" && len(repos) < catalogNamespaceMaxRepos {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
+		// 复用 fetchWith：状态码、Cloudflare 人机校验（含 200 HTML）与
+		// 响应体大小限制都和搜索接口保持一致。
+		data, err := s.fetchWith(ctx, client, current, "application/json")
 		if err != nil {
 			return repos, err
-		}
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", userAgent)
-		resp, err := client.Do(req)
-		if err != nil {
-			return repos, err
-		}
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			resp.Body.Close()
-			return repos, &statusError{code: resp.StatusCode, msg: strings.TrimSpace(string(body))}
-		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if readErr != nil {
-			return repos, readErr
 		}
 		var payload struct {
 			Next    string `json:"next"`

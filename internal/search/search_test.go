@@ -1189,6 +1189,26 @@ func TestHubSearchNoFallbackOnSuccess(t *testing.T) {
 	}
 }
 
+// 用户改过 Docker Hub 分组名时，结果要带上真实组名：控制台按组名查别名
+// 生成 docker pull 命令，写死 dockerhub 会丢掉别名前缀。
+func TestSearchResultUsesConfiguredHubGroup(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"count":1,"results":[{"repo_name":"midaug/kibana","short_description":"x","star_count":1,"pull_count":1}]}`)
+	}))
+	defer primary.Close()
+
+	stubSources(t, primary, nil)
+	svc := New(nil, 3*time.Second, []string{"hub"}, false, discardLogger(),
+		WithHubClient(primary.Client()), WithHubGroup("mirror"))
+	resp := svc.Search(context.Background(), "kibana", 5)
+	if len(resp.Results) != 1 {
+		t.Fatalf("结果数 = %d, 期望 1", len(resp.Results))
+	}
+	if got := resp.Results[0].Group; got != "mirror" {
+		t.Errorf("结果分组 = %q, 期望 mirror", got)
+	}
+}
+
 // 标签接口被人机校验拦截时，应改用 registry.hub.docker.com 备用主机。
 func TestHubTagsFallBackOnCloudflareChallenge(t *testing.T) {
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

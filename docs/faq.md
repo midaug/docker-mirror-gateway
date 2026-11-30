@@ -48,7 +48,7 @@ dockerproxy 等源对不存在的 manifest/blob 返回 500，但 body 里带 `MA
 `hub.docker.com` 对非浏览器客户端启用了 Cloudflare 风控，容器、机房、共享出口 IP 很容易被拦。网关会自动改用 `docker search` 使用的旧版索引接口 `index.docker.io/v1/search`（不做 JS 校验），标签补查改用 `registry.hub.docker.com`，一般无需处理；日志只在第一次提示「已自动改用旧版索引接口」。两个端点都被拦时，给 `dockerhub` 官方源配一个能出网的 `proxy`（搜索复用同一条代理），或临时减少 `search.sources`。
 
 **群晖 Docker / NAS 面板里的镜像搜索没有结果**
-群晖 Docker（DSM / Container Manager）的注册表搜索走的是 Docker Registry v1 的 `GET /v1/search?q=...`。网关已兼容该接口，结果来自与控制台相同的多源搜索（`search.sources`），返回 `num_results` / `results` 结构；`n`、`page` 参数照常生效。搜索没有结果时依次确认：`search.enabled` 没有被关掉（关掉时该接口返回 404）、客户端 IP 在 `access` 白名单内、网关日志里 `path=/v1/search` 的请求确实到达。
+群晖的注册表搜索分两个版本：Container Manager（DSM 7.2）走 Docker Registry v1 的 `GET /v1/search?q=...`，网关已兼容（返回 `num_results` / `results`，`n`、`page` 照常生效）；DSM 7.1 及更早的 Docker 套件不调搜索接口，只拉 `/v2/_catalog` 后在本地按关键字过滤，只能看到 catalog 里的仓库（可通过 `search.expandCatalog` 补全自己的命名空间）。搜索没有结果时依次确认：客户端版本与后端行为是否匹配、`search.enabled` 没有被关掉（关掉时 `/v1/search` 返回 404）、客户端 IP 在 `access` 白名单内、网关日志里 `path=/v1/search` 的请求确实到达。
 
 **`GET /v2/_catalog` 只列出部分仓库**
 网关是拉取代理，无法枚举上游全部仓库。`_catalog` 返回的是拉取记录里出现过的仓库名（去重、按名称排序，支持 `n` / `last` 分页），够 NAS、面板类 UI 浏览；没拉过的仓库不会出现在列表里。

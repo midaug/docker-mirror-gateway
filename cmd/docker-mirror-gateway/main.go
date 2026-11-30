@@ -91,12 +91,15 @@ func run() error {
 	if cfg.Search.EnrichTags != nil {
 		enrichTags = *cfg.Search.EnrichTags
 	}
+	hubGroup := dockerHubGroupName(cfg)
 	hubUser, hubPass := dockerHubSearchCredentials(cfg)
 	searchSvc := search.New(router.SearchClient(), cfg.Search.Timeout.D(), cfg.Search.Sources, enrichUpdated, logger.With("component", "search"),
 		// hub.docker.com 在境内通常只有走代理才通，单独用挂了代理的上游客户端。
 		search.WithHubClient(router.ProxiedSearchClient()),
 		// 复用 Docker Hub 账号提升搜索 API 限额（换 token 失败自动降级匿名）。
 		search.WithHubAuth(hubUser, hubPass),
+		// 结果里标注真实组名，改过组名时控制台生成的拉取命令仍带正确别名。
+		search.WithHubGroup(hubGroup),
 		search.WithTags(enrichTags),
 	)
 	if hubUser != "" {
@@ -334,6 +337,17 @@ func newLogger(cfg config.LogConfig) *slog.Logger {
 // 只取 auth=config（默认）且填了 username 的官方源；passthrough 源用的是
 // 客户端凭证、没有配置账号，跳过。密码字段同时兼容密码与 PAT。
 // 找不到时返回空，搜索服务降级为匿名。
+// dockerHubGroupName 返回 Docker Hub 分组的组名（用户可能改过）。
+// 控制台用它在搜索结果上标注分组、生成带别名前缀的拉取命令。
+func dockerHubGroupName(cfg *config.Config) string {
+	for _, g := range cfg.Groups {
+		if g.IsDockerHub() {
+			return g.Name
+		}
+	}
+	return "dockerhub"
+}
+
 func dockerHubSearchCredentials(cfg *config.Config) (string, string) {
 	for _, g := range cfg.Groups {
 		// 组名是 dockerhub/hub，或组内有 Docker Hub 官方源；改名也不会漏掉账号。

@@ -198,7 +198,7 @@ groups:
 
 `hub.docker.com` 会对容器、机房、共享出口 IP 的 API 客户端返回 Cloudflare 人机校验页（`Just a moment...`，HTTP 403）。搜索遇到这类响应会自动改用 `docker search` 使用的旧版索引接口 `index.docker.io/v1/search`（该接口不做 JS 校验），标签补查改用 `registry.hub.docker.com`，日志只在首次提示「已自动改用旧版索引接口」。兜底是与主接口串行的第二次请求，`search.timeout` 不建议低于 `6s`（默认 `8s` 足够），否则可能来不及完成；两个端点都被拦时，给官方源配一个能出网的 `proxy`——搜索会复用这条代理。
 
-群晖 DSM 7.1 及更早的 Docker 套件在「注册表」里搜索私有注册表时不会调用 `/v1/search`，而是拉 `/v2/_catalog` 后本地按关键字过滤。catalog 只包含网关代理过的仓库，搜自己的命名空间（如 `midaug`）时只能看到拉过的那几个。`search.expandCatalog`（默认开启）会把 catalog 中出现过的 Docker Hub 命名空间下的其他仓库也列出来：每个命名空间最多 500 个，结果缓存 10 分钟；只处理 Docker Hub 分组，Quay 等分组的别名不会误查。关掉后 catalog 恢复为只列已代理仓库。
+群晖 DSM 7.1 及更早的 Docker 套件在「注册表」里搜索私有注册表时不会调用 `/v1/search`，而是拉 `/v2/_catalog` 后本地按关键字过滤。catalog 只包含网关代理过的仓库，搜自己的命名空间（如 `midaug`）时只能看到拉过的那几个。`search.expandCatalog`（默认开启）会把 catalog 中出现过的 Docker Hub 命名空间下的其他仓库也列出来：每个命名空间最多 500 个，结果缓存 10 分钟；只处理 Docker Hub 分组，Quay 等分组的别名不会误查；主接口被人机校验拦截时改用 `registry.hub.docker.com` 拉同一份列表（与搜索兜底一致）。关掉后 catalog 恢复为只列已代理仓库。
 
 控制台的 `/api/v1/search` 与拉取端口兼容的 `/v1/search`（Registry v1）共用这套配置、来源与超时；`search.enabled=false` 时两者都返回 404。
 

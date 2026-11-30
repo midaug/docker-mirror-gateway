@@ -168,6 +168,7 @@ type Service struct {
 	hubAuthPass   string
 	timeout       time.Duration
 	sources       []string
+	hubGroup      string // 结果里标注的 Docker Hub 分组名（用户可能改过组名）
 	enrichUpdated bool
 	enrichTags    bool
 	log           *slog.Logger
@@ -186,6 +187,8 @@ type Service struct {
 	// /v2/_catalog 使用（群晖这类只在 catalog 里本地过滤的客户端）。
 	nsMu    sync.Mutex
 	nsCache map[string]namespaceEntry
+	// catalogFallbackOnce 让 catalog 补全换备用主机的提示只记一次。
+	catalogFallbackOnce sync.Once
 
 	mcrMu    sync.Mutex
 	mcrAt    time.Time
@@ -213,6 +216,18 @@ func WithHubClient(c *http.Client) Option {
 	return func(s *Service) {
 		if c != nil {
 			s.hubClient = c
+		}
+	}
+}
+
+// WithHubGroup 设置搜索结果里标注的 Docker Hub 分组名。
+//
+// 控制台按分组名查别名来生成 docker pull 命令；用户改过组名时如果不传，
+// 结果会被标成默认的 "dockerhub"，别名前缀就会丢。
+func WithHubGroup(name string) Option {
+	return func(s *Service) {
+		if name = strings.TrimSpace(name); name != "" {
+			s.hubGroup = name
 		}
 	}
 }
@@ -257,6 +272,7 @@ func New(client *http.Client, timeout time.Duration, sources []string, enrichUpd
 		client:        client,
 		timeout:       timeout,
 		sources:       sources,
+		hubGroup:      "dockerhub",
 		enrichUpdated: enrichUpdated,
 		log:           log,
 		down:          make(map[string]time.Time),
@@ -652,7 +668,7 @@ func (s *Service) searchHubV2(ctx context.Context, query string, limit int) ([]R
 		}
 		out = append(out, Result{
 			Source:      "hub",
-			Group:       "dockerhub",
+			Group:       s.hubGroup,
 			Name:        name,
 			Description: cleanDescription(desc),
 			Stars:       item.StarCount,
@@ -704,7 +720,7 @@ func (s *Service) searchHubLegacy(ctx context.Context, query string, limit int) 
 		}
 		out = append(out, Result{
 			Source:      "hub",
-			Group:       "dockerhub",
+			Group:       s.hubGroup,
 			Name:        name,
 			Description: cleanDescription(item.Description),
 			Stars:       item.StarCount,

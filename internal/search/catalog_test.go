@@ -111,6 +111,74 @@ func TestExpandCatalogCachesResults(t *testing.T) {
 	}
 }
 
+// /v2/_catalog 补全与搜索共用同一套兜底：主接口被 Cloudflare 拦截时，
+// 换 registry.hub.docker.com 拉同一份列表，否则出口 IP 被风控时补全静默失效。
+func TestExpandCatalogFallsBackOnCloudflareChallenge(t *testing.T) {
+	var fallbackCalls int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("<html><head><title>Just a moment...</title></head></html>"))
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&fallbackCalls, 1)
+		if r.URL.Path != "/v2/repositories/midaug/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"next":"","results":[
+			{"name":"redis","namespace":"midaug"}]}`))
+	}))
+	defer fallback.Close()
+
+	oldPrimary, oldFallback := hubRepoListURL, hubRepoListFallbackURL
+	hubRepoListURL = primary.URL + "/v2/repositories/"
+	hubRepoListFallbackURL = fallback.URL + "/v2/repositories/"
+	defer func() {
+		hubRepoListURL, hubRepoListFallbackURL = oldPrimary, oldFallback
+	}()
+
+	svc := New(fallback.Client(), time.Second, []string{"hub"}, false, nil)
+	got := svc.ExpandCatalog(context.Background(), []string{"midaug/kibana"})
+	if len(got) != 1 || got[0] != "midaug/redis" {
+		t.Fatalf("补全结果 = %v, 期望走备用主机拿到 midaug/redis", got)
+	}
+	if n := atomic.LoadInt32(&fallbackCalls); n != 1 {
+		t.Errorf("备用主机请求次数 = %d, 期望 1", n)
+	}
+}
+
+// 非兜底类错误（如 401）不该换主机重试，避免把凭据问题重复打两遍。
+func TestExpandCatalogNoFallbackOnUnauthorized(t *testing.T) {
+	var fallbackCalls int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&fallbackCalls, 1)
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer fallback.Close()
+
+	oldPrimary, oldFallback := hubRepoListURL, hubRepoListFallbackURL
+	hubRepoListURL = primary.URL + "/v2/repositories/"
+	hubRepoListFallbackURL = fallback.URL + "/v2/repositories/"
+	defer func() {
+		hubRepoListURL, hubRepoListFallbackURL = oldPrimary, oldFallback
+	}()
+
+	svc := New(fallback.Client(), time.Second, []string{"hub"}, false, nil)
+	if got := svc.ExpandCatalog(context.Background(), []string{"midaug/kibana"}); len(got) != 0 {
+		t.Fatalf("补全结果 = %v, 期望空", got)
+	}
+	if n := atomic.LoadInt32(&fallbackCalls); n != 0 {
+		t.Errorf("401 不应触发备用主机，实际请求 %d 次", n)
+	}
+}
+
 // 上游失败时不能让 catalog 卡住：失败结果短暂缓存，且补全返回空集。
 func TestExpandCatalogFailureIsCached(t *testing.T) {
 	var calls int32
@@ -119,9 +187,10 @@ func TestExpandCatalogFailureIsCached(t *testing.T) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	old := hubRepoListURL
+	old, oldFallback := hubRepoListURL, hubRepoListFallbackURL
 	hubRepoListURL = srv.URL + "/v2/repositories/"
-	defer func() { hubRepoListURL = old }()
+	hubRepoListFallbackURL = srv.URL + "/v2/repositories/"
+	defer func() { hubRepoListURL, hubRepoListFallbackURL = old, oldFallback }()
 
 	svc := New(srv.Client(), time.Second, []string{"hub"}, false, nil)
 	for i := 0; i < 2; i++ {
