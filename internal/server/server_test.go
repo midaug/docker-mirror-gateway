@@ -119,8 +119,12 @@ func TestStatusAndDashboard(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Docker Mirror Gateway") {
+	page := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(page, "Docker Mirror Gateway") {
 		t.Errorf("控制台页面异常: code=%d", rec.Code)
+	}
+	if !strings.Contains(page, "https://github.com/midaug/docker-mirror-gateway") {
+		t.Error("控制台页头应包含指向仓库的 GitHub 图标链接")
 	}
 
 	rec = httptest.NewRecorder()
