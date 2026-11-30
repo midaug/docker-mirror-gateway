@@ -345,13 +345,14 @@ func TestV1SearchCompat(t *testing.T) {
 		t.Errorf("v1 搜索补查标签 %d 次, 期望 0", tagHits)
 	}
 
-	// 第二页取剩余结果。
+	// 第二页取剩余结果：bitnami/nginx 的仓库名与查询词一致，排在
+	// nginxinc/nginx-unprivileged 之前。
 	rec = httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/search?q=nginx&n=2&page=2", nil))
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("解析第二页失败: %v", err)
 	}
-	if len(body.Results) != 1 || body.Results[0].Name != "bitnami/nginx" {
+	if len(body.Results) != 1 || body.Results[0].Name != "nginxinc/nginx-unprivileged" {
 		t.Errorf("第二页结果 = %+v", body.Results)
 	}
 

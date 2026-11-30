@@ -197,9 +197,10 @@ func TestNameRelevance(t *testing.T) {
 		want  int
 	}{
 		{"midaug/docker-mirror-gateway", "midaug/docker-mirror-gateway", 0},
-		{"midaug/docker-mirror-gateway-extra", "midaug/docker-mirror-gateway", 1},
-		{"library/nginx", "nginx", 3},
-		{"midaug/kibana", "midaug", 3},
+		{"midaug/docker-mirror-gateway", "docker-mirror-gateway", 1},
+		{"library/nginx", "nginx", 1},
+		{"midaug/kibana", "midaug", 2},
+		{"midaug/docker-mirror-gateway-extra", "midaug/docker-mirror-gateway", 2},
 		{"nginxinc/nginx-unprivileged", "nginx", 3},
 		{"anything", "", 3},
 	}

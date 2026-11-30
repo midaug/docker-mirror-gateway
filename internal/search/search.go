@@ -1079,11 +1079,12 @@ func compareVersion(a, b []int) int {
 	return 0
 }
 
-// nameRelevance 给带命名空间的查询排相关度，越小越靠前：
+// nameRelevance 给搜索结果排相关度，越小越靠前：
 //
 //	0：查询词就是完整仓库名（owner/repo）
-//	1：仓库名以查询词开头（midaug/docker 匹配 midaug/docker-mirror-gateway）
-//	3：其余（含普通关键词查询，保持原有的热度排序）
+//	1：查询词匹配仓库名的最后一段（nginx 匹配 library/nginx）
+//	2：查询词是命名空间（midaug 匹配 midaug/kibana）
+//	3：其余
 //
 // Hub 的关键词搜索会把 owner/repo 的精确结果放在第一条，但后面跟着大量
 // 同名长尾；如果直接按 Star/拉取量重排，精确匹配会被挤到十几名开外，
@@ -1091,14 +1092,23 @@ func compareVersion(a, b []int) int {
 func nameRelevance(name, query string) int {
 	n := strings.ToLower(name)
 	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" || !strings.Contains(q, "/") {
+	if q == "" {
 		return 3
 	}
 	if n == q {
 		return 0
 	}
+	if !strings.Contains(q, "/") {
+		if i := strings.LastIndexByte(n, '/'); i >= 0 && n[i+1:] == q {
+			return 1
+		}
+		if strings.HasPrefix(n, q+"/") {
+			return 2
+		}
+		return 3
+	}
 	if strings.HasPrefix(n, q) {
-		return 1
+		return 2
 	}
 	return 3
 }
